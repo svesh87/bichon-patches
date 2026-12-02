@@ -21,7 +21,7 @@ commit on top of the tag), `scripts/export.sh`, commit `patches/`.
 The sync changes below form one **gentle mode for slow servers**, on only for accounts with
 a "Chunk size" (or with `BICHON_IMAP_FETCH_CHUNK_KB` as the server default). Every other
 account syncs exactly as upstream: batches of the account's batch size, no chunks, header
-comparison in gap-fill, immediate reconnects.
+comparison in gap-fill, upstream's own reconnect backoff.
 
 - **MCP for AI agents** at `/mcp` (streamable HTTP, behind the API token guard), based on
   upstream's unfinished `feature/add-mcp` branch: `list_accounts`, `list_folders`,
@@ -35,7 +35,9 @@ comparison in gap-fill, immediate reconnects.
   "Service Account" button on the users page): a user record with `service_account = true`
   and no e-mail, password or WebUI token. Roles, account access and ACL work as for people;
   login is refused, a password or e-mail cannot be set, only API tokens act for it. After
-  creation the UI opens its token dialog.
+  creation the UI opens its token dialog. Its tokens are upstream's access tokens: since
+  2.4.5 stored as BLAKE3 digests, and tokens issued earlier are rewritten by upstream's
+  startup migration and keep working.
 - **Chunked body download** (opt-in, `crates/core/src/imap/chunked.rs`): each message on
   its own in parts of `BODY.PEEK[]<offset.N>`, as Thunderbird does, instead of whole bodies
   of a batch in one FETCH. For servers that stall or drop the connection on large responses
@@ -45,16 +47,20 @@ comparison in gap-fill, immediate reconnects.
   alone, in parts of that size.
   Per account: "Chunk size" in the account's download settings (`imap_fetch_chunk_kb`;
   empty = server default, `0` = off); server default: `BICHON_IMAP_FETCH_CHUNK_KB`.
-- **Folders without new mail are skipped** (`archive/imap/download/unchanged.rs`): when a
-  folder's UIDNEXT from the round's STATUS has not moved past the archived watermark, its
-  incremental sync opens no connection.
-- **Gap-fill by UID** (same file): with an unchanged UIDVALIDITY the UIDs not archived in
-  the folder are the missing ones and are downloaded right away, without the header scan
-  (upstream fetches `HEADER.FIELDS (MESSAGE-ID)` of every message; Yandex answers each batch
-  in seconds, hours per folder). A changed UIDVALIDITY keeps the full header comparison.
-  Without the header scan upstream's archive-rule pre-filter (2.3.0) has nothing to work on:
-  such messages are downloaded and then dropped by the same rules at store time (chunked
-  download and import apply them too), so they are fetched but never archived.
+- **Folders without new mail are skipped**: no longer the fork's. Upstream does it itself
+  since 2.3.1 (`incremental_skip_target` in `flow.rs`), for every account: a folder whose
+  UIDNEXT from the round's STATUS has not moved past the watermark opens no connection.
+- **Gap-fill by UID** (`archive/imap/download/unchanged.rs`, hooks in `gap_fill.rs`): with
+  an unchanged UIDVALIDITY the UIDs not archived in the folder are the missing ones and are
+  downloaded right away, without the header scan (upstream fetches
+  `HEADER.FIELDS (MESSAGE-ID)` of every message; Yandex answers each batch in seconds, hours
+  per folder). A changed UIDVALIDITY keeps the full header comparison. Runs inside
+  upstream's gap-fill as it is since 2.4.2 (one session per run, retries, backoff). Deletion
+  tombstones (2.4.0) filter the UID list as they filter the header diff, and the complete
+  `UID SEARCH ALL` result is what prunes tombstones of messages gone from the server.
+  Without the header scan the archive-rule pre-filter has no sizes: sender, subject and spam
+  rules still check the fetched headers before download, a size-only rule applies at store
+  time instead (chunked download and import apply the rules too).
 - **Import under server UIDs** (`crates/server/src/svesh_import.rs`, outside `/api/v1`):
   `GET /svesh-api/archived-uids/:account/:mailbox`, `POST /svesh-api/import/:account/:mailbox?uid=&internal_date=`
   with the raw message, for bodies a server no longer hands out but a mail client's offline
@@ -68,8 +74,9 @@ comparison in gap-fill, immediate reconnects.
   reordering and swapping fail. Object names are HMAC(name key, plaintext SHA-256): stable for
   deduplication, useless for "is this message in there". Encrypted layout under
   `<prefix>/v1e/`; a target holding the other layout is refused. No key = upstream behaviour.
-  Restore and drill need the same key. Also fixes a flush race in `download_object` (a tokio
-  file could still be writing its tail after return).
+  Restore and drill need the same key. Every artifact of a restore point goes through it,
+  including the deletion tombstones upstream backs up since 2.4.0. Also fixes a flush race in
+  `download_object` (a tokio file could still be writing its tail after return).
 - **Yearly restore points**: `keep_yearly` in the retention policy (newest point per UTC
   year); the backup form shows all tiers (last, daily, weekly, monthly, yearly) and saves them
   as they are (upstream's form exposed only "last N" and zeroed the others).
@@ -79,8 +86,10 @@ comparison in gap-fill, immediate reconnects.
   equals «счет»; Latin queries for Russian words (`schet`) keep working. Latin tokens and
   trigram fields are untouched. Changes index terms: `bichon-admin reindex` after an upgrade.
 - **Wait before reconnecting** (`crates/core/src/imap/reconnect.rs`): after a dropped
-  connection every retry loop waits before the new LOGIN (upstream reconnected at once and
-  waited afterwards; Yandex drops a LOGIN right after a drop).
+  connection every retry loop of the download and gap-fill waits before the new LOGIN
+  (upstream's batch retries reconnect at once and back off afterwards; Yandex drops a LOGIN
+  right after a drop). Upstream's connection-level retry of the folder listing (2.3.1) is left
+  as it is: it already waits before reconnecting, with its own 5/15/30 s.
 - **Image** `ghcr.io/svesh87/bichon:<upstream>-<build>` (build = CI run number + 100, after
   the old fork's tags): built from source
   (`overlay/docker/svesh.Dockerfile`), runs as uid 1000, by `.github/workflows/build.yml`.
@@ -89,7 +98,7 @@ comparison in gap-fill, immediate reconnects.
 
 `overlay/.github/scripts/svesh-check.sh` (CI job `check`, before the image is built): rustfmt and
 clippy without warnings in the fork's code, the fork's tests, line coverage of the fork's
-files (MCP, chunked download, folder skip, service accounts; test files excluded) at least
+files (MCP, chunked download, gap-fill by UID, service accounts; test files excluded) at least
 80%. The MCP tests run the tools against a temporary store with imported messages and a
 scripted IMAP server (drafts, sync); the download tests use upstream's scripted IMAP server;
 the service account tests go through the REST API in a process of their own (settings are
